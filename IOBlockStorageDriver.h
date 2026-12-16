@@ -250,6 +250,7 @@ typedef UInt32 IOMediaState;
  */
 
 class IOPerfControlClient;
+class IOUserBlockStorageDevice;
 
 #include <IOKit/storage/IOBlockStorageDevice.h>
 #include <IOKit/storage/IOMedia.h>
@@ -348,7 +349,6 @@ protected:
         UInt64         reserved0000;
         UInt64         maxReadBlockTransfer;
         UInt64         maxWriteBlockTransfer;
-        IONotifier *   powerEventNotifier;
         UInt32         deblockRequestWriteLockCount;
         UInt64         maxReadSegmentTransfer;
         UInt64         maxWriteSegmentTransfer;
@@ -361,6 +361,9 @@ protected:
         UInt32         contextsCount;
         UInt32         contextsMaxCount;
         IOPerfControlClient * perfControlClient;
+        IOUserBlockStorageDevice * userBlockStorageDevice;
+        SInt32         shutdownProcessed;
+        thread_call_t  processShutdownThread;
     };
     ExpansionData * _expansionData;
 
@@ -368,8 +371,6 @@ protected:
               IOBlockStorageDriver::_expansionData->maxReadBlockTransfer
     #define _maxWriteBlockTransfer           \
               IOBlockStorageDriver::_expansionData->maxWriteBlockTransfer
-    #define _powerEventNotifier              \
-              IOBlockStorageDriver::_expansionData->powerEventNotifier
     #define _deblockRequestWriteLockCount    \
               IOBlockStorageDriver::_expansionData->deblockRequestWriteLockCount
     #define _maxReadSegmentTransfer          \
@@ -393,7 +394,13 @@ protected:
     #define _contextsMaxCount                \
               IOBlockStorageDriver::_expansionData->contextsMaxCount
     #define _perfControlClient                \
-                 IOBlockStorageDriver::_expansionData->perfControlClient
+              IOBlockStorageDriver::_expansionData->perfControlClient
+    #define _userBlockStorageDevice           \
+              IOBlockStorageDriver::_expansionData->userBlockStorageDevice
+    #define _shutdownProcessed           \
+              IOBlockStorageDriver::_expansionData->shutdownProcessed
+    #define _processShutdownThread           \
+              IOBlockStorageDriver::_expansionData->processShutdownThread
 
     OSSet *         _openClients;
     OSNumber *      _statistics[kStatisticsCount];
@@ -1107,6 +1114,8 @@ public:
 
     virtual IOBlockStorageDevice * getProvider() const APPLE_KEXT_OVERRIDE;
 
+    virtual void systemWillShutdown(IOOptionBits inOptions) APPLE_KEXT_OVERRIDE;
+    
 protected:
 
     IOLock *      _deblockRequestWriteLock;
@@ -1479,6 +1488,8 @@ protected:
                                 IOMemoryDescriptor *  buffer,
                                 IOStorageAttributes * attributes,
                                 IOStorageCompletion * completion);
+
+    void processShutdown(void *eventMask);
 
 public:
 

@@ -33,8 +33,13 @@
 #include <IOKit/storage/IOBlockStorageDriver.h>
 #include <IOKit/storage/IOMedia.h>
 #include <IOKit/storage/IOBlockStoragePerfControlExports.h>
+#include "IOUserBlockStorageDevice_kext.h"
 #include <kern/energy_perf.h>
 #include <kern/thread_call.h>
+#include <libkern/OSAtomic.h>
+#include <AssertMacros.h>
+
+#define kMaximumShutdownProcessingWait_inMilliseconds (5*1000ULL)
 
 #define super IOStorage
 OSDefineMetaClassAndStructors(IOBlockStorageDriver, IOStorage)
@@ -97,7 +102,7 @@ bool IOBlockStorageDriver::init(OSDictionary * properties)
 
     // Initialize our state.
 
-    _expansionData = IONew(ExpansionData, 1);
+    _expansionData = IOMallocType(IOBlockStorageDriver::ExpansionData);
     if (_expansionData == 0)  return false;
 
     initMediaState();
@@ -125,6 +130,9 @@ bool IOBlockStorageDriver::init(OSDictionary * properties)
     _contextsCount                   = 0;
     _contextsMaxCount                = 32;
     _perfControlClient               = NULL;
+    _userBlockStorageDevice          = NULL;
+    _shutdownProcessed               = 0;
+    _processShutdownThread           = NULL;
 
     if (_contextsLock == 0)
         return false;
@@ -133,7 +141,6 @@ bool IOBlockStorageDriver::init(OSDictionary * properties)
     _deblockRequestWriteLockCount    = 0;
     _openAssertions                  = 0;
     _openClients                     = OSSet::withCapacity(2);
-    _powerEventNotifier              = 0;
 
     for (unsigned index = 0; index < kStatisticsCount; index++)
         _statistics[index] = OSNumber::withNumber(0ULL, 64);
@@ -190,6 +197,13 @@ bool IOBlockStorageDriver::start(IOService * provider)
 
     bool success;
 
+    _processShutdownThread = thread_call_allocate(OSMemberFunctionCast(thread_call_func_t,
+                                                                       this,
+                                                                       &IOBlockStorageDriver::processShutdown),
+                                                  (thread_call_param_t)this);
+
+    __Require(_processShutdownThread != NULL, Exit);
+
     // Open the block storage device.
 
     success = open(this);
@@ -199,6 +213,10 @@ bool IOBlockStorageDriver::start(IOService * provider)
         // Prepare the block storage driver for operation.
 
         success = handleStart(provider);
+
+        PMinit();
+
+        provider->joinPMtree(this);
 
         // Close the block storage device.
 
@@ -216,6 +234,77 @@ bool IOBlockStorageDriver::start(IOService * provider)
     }
 
     return success;
+
+Exit:
+
+    return false;
+}
+
+void IOBlockStorageDriver::processShutdown(void *eventMask)
+{
+    IOOptionBits inOptions = (IOOptionBits)(UInt64)eventMask;
+
+    switch (inOptions)
+    {
+    
+        case kIOMessageSystemWillPowerOff:
+        case kIOMessageSystemWillRestart:
+            if (this->open(this)) {
+                if (this->_mediaObject) {
+                    if (!this->_writeProtected) {
+                        this->getProvider()->doSynchronize(0,0);
+                	}
+                	if (!this->_removable && ((inOptions == kIOMessageSystemWillPowerOff) || (inOptions == kIOMessageSystemWillRestart))) {
+                    	this->getProvider()->doEjectMedia();
+                	}
+            	}
+            	this->close(this);
+        	}	
+        	break;
+    	
+        default:
+        	break;
+    	
+	}
+	 
+    __sync_synchronize();
+
+    OSAddAtomic(1, &_shutdownProcessed);
+
+    // release our retain()
+    release();
+}
+
+void IOBlockStorageDriver::systemWillShutdown(IOOptionBits inOptions)
+{
+
+    AbsoluteTime debounceDeadline = 0;
+
+    // skip processing if IOBlockStorageDriver doesn't have any clients, that means there is no media
+    if (_processShutdownThread != NULL && getClient() != NULL && !isInactive ( ))
+    {
+        retain();
+
+        thread_call_enter1(_processShutdownThread, (void*)(UInt64)inOptions);
+
+        // systemWillShutdown watchdog timeout is 30s (cumulative), and those calls are not fully parallelized. 
+        // launch separate thread and wait for 5s, before bailing out. Thread can block if device is unresponsive.
+        clock_interval_to_deadline (kMaximumShutdownProcessingWait_inMilliseconds, kMillisecondScale, &debounceDeadline);
+
+        do
+        {
+            IOSleep(10ULL);
+
+        } while ((OSAddAtomic(0, &_shutdownProcessed) == 0) && (mach_absolute_time ( ) < debounceDeadline));
+
+        if (OSAddAtomic(0, &_shutdownProcessed) == 0)
+        {
+            IOLog("%s[IOBlockStorageDriver]::systemWillShutdown, shutdown thread timed out\n", getName());
+        }
+    }
+
+    // Call IOService::systemWillShutdown to signal that we are all done
+    super::systemWillShutdown ( inOptions );
 }
 
 bool IOBlockStorageDriver::didTerminate(IOService *  provider,
@@ -254,7 +343,7 @@ void IOBlockStorageDriver::free()
         if (context->perfControlContext)
             context->perfControlContext->release();
 
-        IODelete(context, Context, 1);
+        IOFreeType(context, IOBlockStorageDriver::Context);
     }
 
     if (_contextsLock)  IOSimpleLockFree(_contextsLock);
@@ -265,13 +354,16 @@ void IOBlockStorageDriver::free()
     for (unsigned index = 0; index < kStatisticsCount; index++)
         if (_statistics[index])  _statistics[index]->release();
 
-    if (_perfControlClient) {
-        _perfControlClient->unregisterDevice(this, this);
-        _perfControlClient->release();
-        _perfControlClient = NULL;
+    if (_userBlockStorageDevice == NULL)
+    {
+        if (_perfControlClient) {
+            _perfControlClient->unregisterDevice(this, this);
+            _perfControlClient->release();
+            _perfControlClient = NULL;
+        }
     }
 
-    if (_expansionData)  IODelete(_expansionData, ExpansionData, 1);
+    if (_expansionData)  IOFreeType(_expansionData, IOBlockStorageDriver::ExpansionData);
 
     super::free();
 }
@@ -470,16 +562,16 @@ void IOBlockStorageDriver::addToBytesTransferred(UInt64 bytesTransferred,
     if (isWrite)
     {
         _statistics[kStatisticsWrites]->addValue(1);
-        _statistics[kStatisticsBytesWritten]->addValue(bytesTransferred);
-        _statistics[kStatisticsTotalWriteTime]->addValue(totalTime);
-        _statistics[kStatisticsLatentWriteTime]->addValue(latentTime);
+        _statistics[kStatisticsBytesWritten]->addValue((SInt64)bytesTransferred);
+        _statistics[kStatisticsTotalWriteTime]->addValue((SInt64)totalTime);
+        _statistics[kStatisticsLatentWriteTime]->addValue((SInt64)latentTime);
     }
     else
     {
         _statistics[kStatisticsReads]->addValue(1);
-        _statistics[kStatisticsBytesRead]->addValue(bytesTransferred);
-        _statistics[kStatisticsTotalReadTime]->addValue(totalTime);
-        _statistics[kStatisticsLatentReadTime]->addValue(latentTime);
+        _statistics[kStatisticsBytesRead]->addValue((SInt64)bytesTransferred);
+        _statistics[kStatisticsTotalReadTime]->addValue((SInt64)totalTime);
+        _statistics[kStatisticsLatentReadTime]->addValue((SInt64)latentTime);
     }
 }
 
@@ -567,10 +659,9 @@ IOBlockStorageDriver::Context * IOBlockStorageDriver::allocateContext()
 
     if (context == 0)
     {
-        context = IONew(Context, 1);
+        context = IOMallocType(IOBlockStorageDriver::Context);
         if (context)
         {
-            bzero(context, sizeof(Context));
             if  (_perfControlClient) {
                 context->perfControlContext = _perfControlClient->copyWorkContext();
             }
@@ -614,7 +705,7 @@ void IOBlockStorageDriver::deleteContext(
         if (context->perfControlContext)
             context->perfControlContext->release();
 
-        IODelete(context, Context, 1);
+        IOFreeType(context, IOBlockStorageDriver::Context);
     }
 }
 
@@ -633,7 +724,10 @@ void IOBlockStorageDriver::prepareRequestCompletion(void *   target,
     IOBlockStorageDriver * driver  = (IOBlockStorageDriver *) target;
     bool                   isWrite;
     AbsoluteTime           time;
+    AbsoluteTime           preCompletionTime;
+    AbsoluteTime           postCompletionTime;
     UInt64                 timeInNanoseconds;
+    IOService *            device = driver;
 
     isWrite = (context->request.buffer->getDirection() == kIODirectionOut);
 
@@ -649,16 +743,9 @@ void IOBlockStorageDriver::prepareRequestCompletion(void *   target,
 
     // Update the total number of bytes transferred and the total transfer time.
 
-    clock_get_uptime(&time);
+    clock_get_uptime(&preCompletionTime);
 
-    auto perfControlClient = driver->_perfControlClient;
-    if (perfControlClient && context->perfControlContext) {
-        IOPerfControlClient::WorkEndArgs end_args;
-        end_args.end_time = time;
-
-        perfControlClient->workEndWithContext(driver, context->perfControlContext, &end_args);
-    }
-
+    time = preCompletionTime;
     SUB_ABSOLUTETIME(&time, &context->timeStart);
     absolutetime_to_nanoseconds(time, &timeInNanoseconds);
 
@@ -671,13 +758,41 @@ void IOBlockStorageDriver::prepareRequestCompletion(void *   target,
         driver->incrementErrors(isWrite);
     }
 
+    // Release the retain taken on buffer before calling the completion.
+    context->request.buffer->release();
+    
     // Complete the transfer request.
-
     IOStorage::complete(&context->request.completion, status, actualByteCount);
+
+    clock_get_uptime(&postCompletionTime);
+
+    auto perfControlClient = driver->_perfControlClient;
+    if (perfControlClient && context->perfControlContext) {
+        IOPerfControlClient::WorkEndArgs endArgs;
+        endArgs.version = IOBlockStorageCurrentWorkArgsVersion;
+        endArgs.size = sizeof(IOPerfControlClient::WorkEndArgs);
+
+        // IOPerfControl needs both the timestamps to separately compute Drive time and CPU time
+        // pre_completion_time - Helps compute Drive I/O time
+        // post_completion_time -  Helps compute CPU active time which includes upstream completion
+        endArgs.end_time = preCompletionTime;
+
+        IOBlockStorageWorkEndArgs storageEndArgs;
+        storageEndArgs.postCompletionTime = postCompletionTime;
+
+        endArgs.driver_data = reinterpret_cast<void*>(&storageEndArgs);
+
+        if (driver->_userBlockStorageDevice)
+        {
+            device = driver->getProvider();
+        }
+
+        perfControlClient->workEndWithContext(device, context->perfControlContext, &endArgs);
+    }
 
     // Release our resources.
 
-    context->request.buffer->release();
+    
 
     driver->deleteContext(context);
 
@@ -1175,39 +1290,6 @@ IOBlockStorageDriver::getMediaState() const
     }
 }
 
-IOReturn
-IOBlockStorageDriver::handlePowerEvent(void *target,void *refCon,
-                                       UInt32 messageType,IOService *provider,
-                                       void *messageArgument,vm_size_t argSize)
-{
-    IOBlockStorageDriver *driver = (IOBlockStorageDriver *)target;
-    IOReturn result;
-
-    switch (messageType) {
-        case kIOMessageSystemWillPowerOff:
-        case kIOMessageSystemWillRestart:
-            if (driver->open(driver)) {
-                if (driver->_mediaObject) {
-                    if (!driver->_writeProtected) {
-                        driver->getProvider()->doSynchronize(0,0);
-                    }
-                    if (!driver->_removable && (messageType == kIOMessageSystemWillPowerOff)) {
-                        driver->getProvider()->doEjectMedia();
-                    }
-                }
-                driver->close(driver);
-            }
-            result = kIOReturnSuccess;
-            break;
-
-        default:
-            result = kIOReturnUnsupported;
-            break;
-    }
-
-    return(result);
-}
-
 bool
 IOBlockStorageDriver::handleStart(IOService * provider)
 {
@@ -1382,12 +1464,21 @@ IOBlockStorageDriver::handleStart(IOService * provider)
     }
 
     /* Set up perfcontrol client to track IO */
-    _perfControlClient = IOPerfControlClient::copyClient(this, 0);
-    if (_perfControlClient ) {
-        IOReturn ret = _perfControlClient->registerDevice(this, this);
-        if ( ret != kIOReturnSuccess ) {
-            _perfControlClient->release();
-            _perfControlClient = NULL;
+    _userBlockStorageDevice = OSDynamicCast(IOUserBlockStorageDevice, provider);
+
+    if (_userBlockStorageDevice) {
+        _perfControlClient = _userBlockStorageDevice->getPerfControlClient();
+        assert(_perfControlClient != NULL);
+    }
+    else {
+        _perfControlClient = IOPerfControlClient::copyClient(this, 0);
+
+        if (_perfControlClient ) {
+            IOReturn ret = _perfControlClient->registerDevice(provider, this);
+            if ( ret != kIOReturnSuccess ) {
+                _perfControlClient->release();
+                _perfControlClient = NULL;
+            }
         }
     }
 
@@ -1403,13 +1494,6 @@ IOBlockStorageDriver::handleStart(IOService * provider)
 	IOLog("%s[IOBlockStorageDriver]::handleStart: err '%s' from checkForMedia\n",
 			getName(),stringFromReturn(result));
         return(false);
-    }
-
-    /* Set up the power event handler for restarts and shutdowns: */
-
-    _powerEventNotifier = registerPrioritySleepWakeInterest(handlePowerEvent,this);
-    if (_powerEventNotifier) {
-        retain();
     }
 
     return(true);
@@ -1608,17 +1692,21 @@ IOBlockStorageDriver::rejectMedia(void)
 void
 IOBlockStorageDriver::stop(IOService * provider)
 {
-    if (_powerEventNotifier) {
-        _powerEventNotifier->remove();
-        _powerEventNotifier = NULL;
-        release();
+    PMstop ( );
+
+    if (_processShutdownThread != NULL)
+    {
+        boolean_t result = thread_call_cancel_wait(_processShutdownThread);
+
+        if (result)
+        {
+            // release the retain taken while scheduling the shutdown thread
+            release();
+        }
+        thread_call_free(_processShutdownThread);
+        _processShutdownThread = NULL;
     }
-    
-    if (_perfControlClient) {
-        _perfControlClient->unregisterDevice(this, this);
-        _perfControlClient->release();
-        _perfControlClient = NULL;
-    }
+
     super::stop(provider);
 }
 
@@ -2249,7 +2337,7 @@ bool IODeblocker::getNextStage()
     //
 
     _chunksCount = 0;
-    _flags       = (_flags & ~kIOMemoryDirectionMask) | kIODirectionNone;
+    _flags       = (_flags & ~(IOOptionBits)kIOMemoryDirectionMask) | kIODirectionNone;
     _length      = 0;
 
     switch ( _requestBuffer->getDirection() )
@@ -2262,7 +2350,7 @@ bool IODeblocker::getNextStage()
                 {
                     _stage     = kStageLast;
                     _excessBuffer->setDirection(kIODirectionIn);
-                    _flags     = (_flags & ~kIOMemoryDirectionMask) | kIODirectionIn;
+                    _flags     = (_flags & ~(IOOptionBits)kIOMemoryDirectionMask) | kIODirectionIn;
                     _byteStart = _requestStart - _excessCountStart;
 
                     if ( _excessCountStart )
@@ -2309,7 +2397,7 @@ bool IODeblocker::getNextStage()
                     {
                         _stage = kStagePrepareExcessStart;
                         _excessBuffer->setDirection(kIODirectionIn);
-                        _flags     = (_flags & ~kIOMemoryDirectionMask) | kIODirectionIn;
+                        _flags     = (_flags & ~(IOOptionBits)kIOMemoryDirectionMask) | kIODirectionIn;
                         _byteStart = _requestStart - _excessCountStart;
 
                         _chunks[_chunksCount].buffer = _excessBuffer;
@@ -2332,7 +2420,7 @@ bool IODeblocker::getNextStage()
                         {
                             _stage = kStagePrepareExcessFinal;
                             _excessBuffer->setDirection(kIODirectionIn);
-                            _flags     = (_flags & ~kIOMemoryDirectionMask) | kIODirectionIn;
+                            _flags     = (_flags & ~(IOOptionBits)kIOMemoryDirectionMask) | kIODirectionIn;
                             _byteStart = _requestStart + _requestCount +
                                          _excessCountFinal - _blockSize;
 
@@ -2353,7 +2441,7 @@ bool IODeblocker::getNextStage()
                 {
                     _stage     = kStageLast;
                     _excessBuffer->setDirection(kIODirectionOut);
-                    _flags     = (_flags & ~kIOMemoryDirectionMask) | kIODirectionOut;
+                    _flags     = (_flags & ~(IOOptionBits)kIOMemoryDirectionMask) | kIODirectionOut;
                     _byteStart = _requestStart - _excessCountStart;
 
                     if ( _excessCountStart )
@@ -2851,7 +2939,7 @@ UInt64 IOBreaker::getBreakSize(
 
         if ( segment == 0 )
         {
-            segment = buffer->getPhysicalSegment(bufferOffset, &segmentSize, 0);
+            segment = buffer->getPhysicalSegment(bufferOffset, &segmentSize, kIOMemoryMapperNone);
 
             assert(segment);
             assert(segmentSize);
@@ -2873,7 +2961,7 @@ UInt64 IOBreaker::getBreakSize(
 
             segmentCount++;
         }
-		else if ( chunk + chunkSize == segment )
+		else if ( (chunk + chunkSize == segment) || (IOMapper::gSystem != NULL) )
         {
             breakSize  += segmentSize;
             chunkSize  += segmentSize;
@@ -3420,6 +3508,7 @@ void IOBlockStorageDriver::prepareRequest(UInt64                byteStart,
 
     IOStorageCompletion completionOut;
     Context *           context;
+    IOService *         device = this;
 
     // Determine whether the attributes are valid.
 
@@ -3475,6 +3564,8 @@ void IOBlockStorageDriver::prepareRequest(UInt64                byteStart,
 
     if (_perfControlClient && context->perfControlContext) {
         IOPerfControlClient::WorkSubmitArgs submitArgs;
+        submitArgs.version = IOBlockStorageCurrentWorkArgsVersion;
+        submitArgs.size = sizeof(IOPerfControlClient::WorkSubmitArgs);
         submitArgs.submit_time = context->timeStart;
 
         IOBlockStorageWorkFlags flags;
@@ -3486,7 +3577,13 @@ void IOBlockStorageDriver::prepareRequest(UInt64                byteStart,
         flags.ioSize = buffer->getLength();
 
         submitArgs.driver_data = reinterpret_cast<void*>(&flags);
-        _perfControlClient->workSubmitAndBeginWithContext(this, context->perfControlContext, &submitArgs, nullptr);
+
+        if (_userBlockStorageDevice)
+        {
+            device = getProvider();
+        }
+
+        _perfControlClient->workSubmitAndBeginWithContext(device, context->perfControlContext, &submitArgs, nullptr);
     }
 
     // Deblock the transfer.
